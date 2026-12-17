@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Back up Signal Desktop to a tar.gz that can be restored on any machine.
+
+Signal encrypts its database key with a password from this machine's keyring.
+The archive gets a config.json holding the decrypted key instead; the Signal
+folder itself is never modified. Uses only the Python standard library plus
+libcrypto and libsecret, which Debian and the signal-desktop package provide.
+"""
+
+import argparse
+import ctypes
+import ctypes.util
+import hashlib
+import hmac
+import io
+import json
+import os
+import re
+import sys
+import tarfile
+import time
+from pathlib import Path
+
+# Lock files tied to this host; restoring them can stop Signal from starting.
+EXCLUDE = {"SingletonLock", "SingletonCookie", "SingletonSocket"}
+
+KEYRING_SCHEMA = b"chrome_libsecret_os_crypt_password_v2"
+
+
+class BackupError(Exception):
+    pass
+
+
+def load_library(name, fallback):
+    try:
+        return ctypes.CDLL(ctypes.util.find_library(name) or fallback)
+    except OSError as e:
+        raise BackupError(f"cannot load {fallback}: {e}")
+
+
+# --- Locating Signal ---------------------------------------------------------
+
+def find_source():
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    candidates = [
+        config_home / "Signal",
+        Path.home() / ".var/app/org.signal.Signal/config/Signal",  # Flatpak
+    ]
+    found = [p for p in candidates if (p / "config.json").is_file()]
+    if not found:
+        raise BackupError("no Signal folder found, looked in:\n  "
+                          + "\n  ".join(map(str, candidates)))
+    if len(found) > 1:
+        raise BackupError("several Signal folders found, choose one with --source:\n  "
+                          + "\n  ".join(map(str, found)))
+    return found[0]
+
+
+def signal_pids(source):
+    """PIDs that are Signal, or that have files open in the Signal folder."""
+    prefix = f"{source}/"
+    pids = []
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            argv0 = (proc / "cmdline").read_bytes().split(b"\0")[0]
+            if os.path.basename(argv0) == b"signal-desktop":
+                pids.append(int(proc.name))
+                continue
+            for fd in (proc / "fd").iterdir():
+                if os.readlink(fd).startswith(prefix):
+                    pids.append(int(proc.name))
+                    break
+        except OSError:
+            continue  # process exited, or belongs to another user
+    return sorted(pids)
+
+
+# --- Decrypting the key ------------------------------------------------------
+
+def keyring_password():
+    """Read Signal's password from the keyring (may show an unlock prompt)."""
+    glib = load_library("glib-2.0", "libglib-2.0.so.0")
+    secret = load_library("secret-1", "libsecret-1.so.0")
+
+    class GError(ctypes.Structure):
+        _fields_ = [("domain", ctypes.c_uint32), ("code", ctypes.c_int),
+                    ("message", ctypes.c_char_p)]
+
+    glib.g_hash_table_new.restype = ctypes.c_void_p
+    glib.g_hash_table_new.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    glib.g_hash_table_insert.argtypes = [ctypes.c_void_p] * 3
+    secret.secret_password_lookupv_sync.restype = ctypes.c_char_p
+    secret.secret_password_lookupv_sync.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.POINTER(ctypes.POINTER(GError))]
+
+    # These buffers must outlive the lookup, as the table only holds pointers.
+    strings = [ctypes.create_string_buffer(s) for s in
+               (b"xdg:schema", KEYRING_SCHEMA, b"application", b"Signal")]
+    ptrs = [ctypes.addressof(s) for s in strings]
+    table = glib.g_hash_table_new(
+        ctypes.cast(glib.g_str_hash, ctypes.c_void_p),
+        ctypes.cast(glib.g_str_equal, ctypes.c_void_p))
+    glib.g_hash_table_insert(table, ptrs[0], ptrs[1])
+    glib.g_hash_table_insert(table, ptrs[2], ptrs[3])
+
+    error = ctypes.POINTER(GError)()
+    password = secret.secret_password_lookupv_sync(None, table, None, ctypes.byref(error))
+    if error:
+        raise BackupError("cannot read the keyring: "
+                          + error.contents.message.decode(errors="replace")
+                          + "\nRun this from a terminal in the desktop session Signal runs in.")
+    if password is None:
+        raise BackupError("the keyring has no password stored for Signal, or it is locked")
+    return password
+
+
+def aes_128_cbc_decrypt(key, iv, data):
+    """Return the plaintext, or None if the padding is wrong."""
+    crypto = load_library("crypto", "libcrypto.so.3")
+    crypto.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+    crypto.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+    crypto.EVP_aes_128_cbc.restype = ctypes.c_void_p
+    crypto.EVP_DecryptInit_ex.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+    crypto.EVP_DecryptUpdate.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
+        ctypes.c_char_p, ctypes.c_int]
+    crypto.EVP_DecryptFinal_ex.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+
+    out = ctypes.create_string_buffer(len(data) + 16)
+    n, final = ctypes.c_int(), ctypes.c_int()
+    ctx = crypto.EVP_CIPHER_CTX_new()
+    try:
+        ok = (crypto.EVP_DecryptInit_ex(ctx, crypto.EVP_aes_128_cbc(), None, key, iv) == 1
+              and crypto.EVP_DecryptUpdate(ctx, out, ctypes.byref(n), data, len(data)) == 1
+              and crypto.EVP_DecryptFinal_ex(
+                  ctx, ctypes.addressof(out) + n.value, ctypes.byref(final)) == 1)
+    finally:
+        crypto.EVP_CIPHER_CTX_free(ctx)
+    return out.raw[:n.value + final.value] if ok else None
+
+
+def decrypt_key(config):
+    """Decrypt encryptedKey the way Chromium's OSCrypt does on Linux."""
+    blob = bytes.fromhex(config["encryptedKey"])
+    version, data = blob[:3], blob[3:]
+    if version == b"v10":
+        password = b"peanuts"  # Chromium's fixed password when there is no keyring
+    elif version == b"v11":
+        backend = config.get("safeStorageBackend", "")
+        if backend.startswith("kwallet"):
+            raise BackupError(f"Signal uses {backend}; only GNOME keyring/libsecret is supported")
+        password = keyring_password()
+    else:
+        raise BackupError(f"unknown encryptedKey format {version!r}")
+
+    # Chromium falls back to an empty password (crbug.com/40055416), so do too.
+    for candidate in (password, b""):
+        aes_key = hashlib.pbkdf2_hmac("sha1", candidate, b"saltysalt", 1, 16)
+        plain = aes_128_cbc_decrypt(aes_key, b" " * 16, data)
+        if plain and re.fullmatch(rb"[0-9a-fA-F]{64}", plain):
+            return plain.decode()
+    raise BackupError("could not decrypt encryptedKey with the password from the keyring")
+
+
+def key_opens_database(key, db_path):
+    """Check the key against the HMAC of the first SQLCipher 4 page."""
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", key):
+        return False
+    with open(db_path, "rb") as f:
+        page = f.read(4096)
+    if len(page) < 4096:
+        raise BackupError(f"{db_path} is too small to be a Signal database")
+    salt, body, stored = page[:16], page[16:-64], page[-64:]
+    hmac_key = hashlib.pbkdf2_hmac(
+        "sha512", bytes.fromhex(key), bytes(b ^ 0x3A for b in salt), 2, 32)
+    page_number = (1).to_bytes(4, "little")
+    actual = hmac.digest(hmac_key, body + page_number, "sha512")
+    return hmac.compare_digest(actual, stored)
+
+
+def portable_config(source):
+    """Return config.json contents with the verified key in plain text."""
+    config = json.loads((source / "config.json").read_text(encoding="utf-8"))
+    db_path = source / "sql/db.sqlite"
+    if not db_path.is_file():
+        raise BackupError(f"{db_path} does not exist")
+
+    # A plain key exists if Signal found no keyring, and at times under Flatpak.
+    key = config.get("key")
+    if not (isinstance(key, str) and key_opens_database(key, db_path)):
+        if not config.get("encryptedKey"):
+            raise BackupError("config.json has no key that opens the database")
+        key = decrypt_key(config)
+        if not key_opens_database(key, db_path):
+            raise BackupError("the decrypted key does not open the database")
+
+    # Signal refuses to start if safeStorageBackend differs from the new machine's.
+    config.pop("encryptedKey", None)
+    config.pop("safeStorageBackend", None)
+    config["key"] = key
+    return (json.dumps(config, indent=2) + "\n").encode()
+
+
+# --- Writing the archive -----------------------------------------------------
+
+def write_archive(source, config, output):
+    def keep(info):
+        top, _, rest = info.name.partition("/")
+        return None if rest in EXCLUDE or rest == "config.json" else info
+
+    partial = output.with_name(output.name + ".partial")
+    # Created as 0600, since the archive can open the whole message history.
+    fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as raw:
+            # Attachments are encrypted and do not compress, so favour speed.
+            with tarfile.open(fileobj=raw, mode="w:gz", compresslevel=1) as tar:
+                tar.add(source, arcname="Signal", filter=keep)
+                info = tar.gettarinfo(source / "config.json", arcname="Signal/config.json")
+                info.size = len(config)
+                info.mode = 0o600
+                tar.addfile(info, io.BytesIO(config))
+            raw.flush()
+            os.fsync(raw.fileno())
+        os.rename(partial, output)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Back up Signal Desktop to a tar.gz that can be restored on any machine. "
+                    "The archive contains the decrypted database key, so keep it safe.")
+    parser.add_argument("output", nargs="?", type=Path,
+                        help="archive to create (default: ./signal-backup-DATE.tar.gz)")
+    parser.add_argument("--source", type=Path, help="Signal folder (default: auto-detect)")
+    args = parser.parse_args()
+
+    output = args.output or Path(time.strftime("signal-backup-%Y%m%d-%H%M%S.tar.gz"))
+    output = output.absolute()
+    source = (args.source or find_source()).resolve()
+    if not (source / "config.json").is_file():
+        raise BackupError(f"{source} has no config.json")
+    if output.exists():
+        raise BackupError(f"{output} already exists")
+    if output.parent.resolve().is_relative_to(source):
+        raise BackupError("the archive cannot be written inside the Signal folder")
+    pids = signal_pids(source)
+    if pids:
+        raise BackupError("Signal is running (PID " + ", ".join(map(str, pids))
+                          + "). Quit it first with File > Quit; closing the window may not be enough.")
+
+    config = portable_config(source)
+    print("Key decrypted, and verified against the database.")
+    print(f"Archiving {source} ...")
+    write_archive(source, config, output)
+    if signal_pids(source):
+        output.unlink()
+        raise BackupError("Signal was started during the backup; archive removed, try again")
+
+    print(f"Created {output} ({output.stat().st_size / 1e6:.1f} MB)")
+    print("WARNING: it contains the decrypted key. Anyone who has it can read your messages.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (BackupError, OSError, ValueError, tarfile.TarError) as e:
+        sys.exit(f"signal-backup: error: {e}")
+    except KeyboardInterrupt:
+        sys.exit("\nsignal-backup: interrupted")
